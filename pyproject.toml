@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "yansh-subtitle"
+version = "0.1.0"
+description = "Burn Chinese subtitles into English tutorial videos via Claude."
+requires-python = ">=3.11"
+authors = [{ name = "ShengYan" }]
+dependencies = [
+  "yt-dlp>=2024.10.0",
+  "openai>=1.40.0",
+  "python-dotenv>=1.0.0",
+  "tenacity>=8.2",
+  "edge-tts>=6.1.0",
+  "librosa>=0.10.0",
+]
+
+[project.optional-dependencies]
+whisper = ["openai-whisper>=20231117"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+yansh-subtitle = "yansh_subtitle.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/yansh_subtitle"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

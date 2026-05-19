@@ -1,0 +1,43 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Claude Code local state
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+*.egg
+build/
+dist/
+
+# Venvs
+venv/
+.venv/
+env/
+
+# Output / temp
+output/
+work/
+work_*/
+*.mp3
+*.mp4
+*.m4a
+*.wav
+*.srt
+!tests/**/*.srt
+*.log
+frame_test.jpg
+_smoke_*.py
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+Thumbs.db
+.DS_Store
