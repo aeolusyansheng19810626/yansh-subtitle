@@ -21,18 +21,8 @@ def _is_speakable(text: str) -> bool:
 log = logging.getLogger(__name__)
 
 DEFAULT_VOICE = "zh-CN-XiaoxiaoNeural"
-FEMALE_VOICE = "zh-CN-XiaoxiaoNeural"
-MALE_VOICE = "zh-CN-YunxiNeural"
 MAX_SPEED = 1.5  # cap atempo so it stays intelligible
 CONCURRENCY = 8
-
-
-def _voice_for(speaker: str | None, default: str) -> str:
-    if speaker == "male":
-        return MALE_VOICE
-    if speaker == "female":
-        return FEMALE_VOICE
-    return default
 
 
 def _check_ffmpeg():
@@ -94,11 +84,14 @@ async def _synth_all(
     workdir.mkdir(parents=True, exist_ok=True)
     sem = asyncio.Semaphore(CONCURRENCY)
 
-    # filename embeds voice so a voice change invalidates the cache
-    paths: list[Path] = []
-    for e, v in zip(entries, voices):
-        suffix = "f" if v == FEMALE_VOICE else ("m" if v == MALE_VOICE else "x")
-        paths.append(workdir / f"clip_{e.index:05d}_{suffix}.mp3")
+    # filename embeds short voice id so voice changes invalidate cache
+    def _vid(v: str) -> str:
+        # zh-CN-XiaoxiaoNeural -> Xiaoxiao
+        return v.split("-")[-1].replace("Neural", "")[:10]
+
+    paths: list[Path] = [
+        workdir / f"clip_{e.index:05d}_{_vid(v)}.mp3" for e, v in zip(entries, voices)
+    ]
 
     done = [0]
     total = len(entries)
@@ -209,11 +202,18 @@ def synthesize_track(
     out_mp3: Path,
     workdir: Path,
     voice: str = DEFAULT_VOICE,
-    speakers: dict[int, str] | None = None,
+    voice_map: dict[int, str] | None = None,
+    align_to_video: bool = False,
+    inter_pause: float = 0.3,
 ) -> Path:
-    """Read translated SRT, synthesize each entry, assemble into one mp3 aligned to timeline.
-    If speakers dict given, choose voice per entry: male=Yunxi, female=Xiaoxiao,
-    unknown carries forward from previous entry.
+    """Read translated SRT, synthesize each entry, assemble into one mp3.
+
+    voice_map: optional {entry_index: voice_name}. Falls back to `voice` for missing entries.
+
+    align_to_video=False (default): clips back-to-back with inter_pause silence between,
+        no atempo speedup. Best for audio-only listening; sounds natural.
+    align_to_video=True: clips placed at SRT timestamps, atempo speedup if too long.
+        Use when the audio needs to play in sync with the original video.
     """
     _check_ffmpeg()
     workdir = Path(workdir)
@@ -228,51 +228,49 @@ def synthesize_track(
     if not entries:
         raise BurnError(f"empty SRT: {zh_srt}")
 
-    voices: list[str] = []
-    last_voice = voice
-    if speakers:
-        for e in entries:
-            label = speakers.get(e.index, "unknown")
-            if label == "unknown":
-                voices.append(last_voice)
-            else:
-                v = _voice_for(label, voice)
-                voices.append(v)
-                last_voice = v
-    else:
-        voices = [voice] * len(entries)
+    voices: list[str] = [
+        (voice_map.get(e.index, voice) if voice_map else voice) for e in entries
+    ]
 
-    if speakers:
-        m = sum(1 for v in voices if v == MALE_VOICE)
-        f = sum(1 for v in voices if v == FEMALE_VOICE)
-        log.info("synthesizing %d clips (male=%d, female=%d, conc=%d)...", len(entries), m, f, CONCURRENCY)
+    from collections import Counter
+    distribution = Counter(voices)
+    if len(distribution) > 1:
+        log.info("synthesizing %d clips (%s, conc=%d)...", len(entries),
+                 ", ".join(f"{v.split('-')[-1].replace('Neural','')}×{c}" for v, c in distribution.items()),
+                 CONCURRENCY)
     else:
-        log.info("synthesizing %d clips with %s (conc=%d)...", len(entries), voice, CONCURRENCY)
+        log.info("synthesizing %d clips with %s (conc=%d)...", len(entries), voices[0], CONCURRENCY)
     raw_paths = asyncio.run(_synth_all(entries, voices, clips_dir))
 
-    log.info("aligning to timeline (max speed %.1fx)...", MAX_SPEED)
     timeline: list[Path] = []
-    cursor = 0.0  # current end of assembled audio, in seconds
-    for entry, raw in zip(entries, raw_paths):
-        raw_dur = _ffprobe_duration(raw)
-        target_start = entry.start.total_seconds()
-        target_end = entry.end.total_seconds()
-        target_dur = max(target_end - target_start, 0.1)
+    if align_to_video:
+        log.info("aligning to original video timeline (max speed %.1fx)...", MAX_SPEED)
+        cursor = 0.0
+        for entry, raw in zip(entries, raw_paths):
+            raw_dur = _ffprobe_duration(raw)
+            target_dur = max(entry.end.total_seconds() - entry.start.total_seconds(), 0.1)
+            adj = adjusted_dir / raw.name
+            new_dur = _adjust_clip(raw, adj, target_dur, raw_dur)
 
-        adj = adjusted_dir / raw.name
-        new_dur = _adjust_clip(raw, adj, target_dur, raw_dur)
-
-        # silence gap to push start time to target_start (or last cursor, whichever is later)
-        actual_start = max(target_start, cursor)
-        gap = actual_start - cursor
-        if gap > 0.05:
-            sil = silence_dir / f"sil_{entry.index:05d}.mp3"
-            _make_silence(sil, gap)
-            timeline.append(sil)
-            cursor += gap
-
-        timeline.append(adj)
-        cursor += new_dur
+            actual_start = max(entry.start.total_seconds(), cursor)
+            gap = actual_start - cursor
+            if gap > 0.05:
+                sil = silence_dir / f"sil_{entry.index:05d}.mp3"
+                _make_silence(sil, gap)
+                timeline.append(sil)
+                cursor += gap
+            timeline.append(adj)
+            cursor += new_dur
+    else:
+        log.info("assembling back-to-back with %.0fms inter-sentence pause...", inter_pause * 1000)
+        # one shared silence file for the inter-sentence pause
+        pause = silence_dir / f"pause_{int(inter_pause * 1000)}ms.mp3"
+        if not pause.exists():
+            _make_silence(pause, inter_pause)
+        for i, raw in enumerate(raw_paths):
+            timeline.append(raw)
+            if i < len(raw_paths) - 1:
+                timeline.append(pause)
 
     list_file = workdir / "concat.txt"
     _concat_audio(timeline, out_mp3, list_file)

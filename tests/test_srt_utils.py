@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from yansh_subtitle.srt_utils import SrtEntry, dumps, format_timestamp, parse_text
+from yansh_subtitle.srt_utils import SrtEntry, dumps, format_timestamp, merge_into_sentences, parse_text
 
 
 SAMPLE = """1
@@ -64,3 +64,68 @@ def test_dump_with_multiline():
     text = dumps(entries)
     assert "你好\n世界" in text
     assert text.endswith("\n")
+
+
+def _e(i, s, e, text):
+    return SrtEntry(i, timedelta(seconds=s), timedelta(seconds=e), text)
+
+
+def test_merge_basic_period():
+    entries = [
+        _e(1, 0, 3, "a bunch of people at Anthropic write"),
+        _e(2, 1, 5, "code, and so we made this"),
+        _e(3, 3, 8, "internal tool called Claude Code."),
+        _e(4, 6, 11, "What industry will get disrupted?"),
+    ]
+    out = merge_into_sentences(entries)
+    assert len(out) == 2
+    assert out[0].start == timedelta(seconds=0)
+    assert out[0].end == timedelta(seconds=8)
+    assert out[0].text.endswith("Claude Code.")
+    assert "bunch of people" in out[0].text
+    assert out[1].text == "What industry will get disrupted?"
+
+
+def test_merge_no_terminator_force_flush_by_duration():
+    # 30 seconds of fragments without a single period
+    entries = [_e(i, i * 2, (i + 1) * 2 + 1, f"fragment {i}") for i in range(15)]
+    out = merge_into_sentences(entries, max_duration=10.0, max_chars=10000)
+    assert len(out) >= 2  # forced flushes
+
+
+def test_merge_force_flush_by_length():
+    long_text = "x" * 200
+    entries = [_e(i, i, i + 1, long_text) for i in range(5)]
+    out = merge_into_sentences(entries, max_duration=10000, max_chars=300)
+    assert len(out) >= 2
+
+
+def test_merge_handles_question_mark():
+    entries = [
+        _e(1, 0, 2, "Is this AI"),
+        _e(2, 1, 3, "really useful?"),
+        _e(3, 2, 4, "Yes."),
+    ]
+    out = merge_into_sentences(entries)
+    assert len(out) == 2
+    assert out[0].text == "Is this AI really useful?"
+    assert out[1].text == "Yes."
+
+
+def test_merge_indices_renumbered():
+    entries = [
+        _e(7, 0, 1, "Hello."),
+        _e(8, 1, 2, "World."),
+    ]
+    out = merge_into_sentences(entries)
+    assert [e.index for e in out] == [1, 2]
+
+
+def test_merge_skips_empty_entries():
+    entries = [
+        _e(1, 0, 1, "Hello."),
+        _e(2, 1, 2, ""),
+        _e(3, 2, 3, "World."),
+    ]
+    out = merge_into_sentences(entries)
+    assert len(out) == 2

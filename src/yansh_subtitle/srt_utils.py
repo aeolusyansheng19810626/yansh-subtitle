@@ -86,3 +86,61 @@ def dumps(entries: Iterable[SrtEntry]) -> str:
         out.append(e.text)
         out.append("")
     return "\n".join(out).rstrip("\n") + "\n"
+
+
+_SENTENCE_END_RE = re.compile(r'[.!?](["\')\]]?)\s*$')
+
+
+def merge_into_sentences(
+    entries: list[SrtEntry],
+    max_duration: float = 18.0,
+    max_chars: int = 600,
+) -> list[SrtEntry]:
+    """Merge consecutive SRT entries into sentence-bounded units.
+
+    Flush on:
+      - text ends with sentence terminator (. ! ?, optionally followed by quote/paren)
+      - accumulated duration >= max_duration
+      - accumulated text length >= max_chars
+
+    Preserves time: merged.start = first.start, merged.end = last.end.
+    Renumbers indices from 1.
+    """
+    merged: list[SrtEntry] = []
+    buf_texts: list[str] = []
+    buf_start: timedelta | None = None
+    buf_end: timedelta | None = None
+
+    def _flush():
+        nonlocal buf_texts, buf_start, buf_end
+        if not buf_texts or buf_start is None or buf_end is None:
+            buf_texts, buf_start, buf_end = [], None, None
+            return
+        joined = " ".join(t for t in buf_texts if t).strip()
+        if joined:
+            merged.append(SrtEntry(
+                index=len(merged) + 1,
+                start=buf_start,
+                end=buf_end,
+                text=joined,
+            ))
+        buf_texts, buf_start, buf_end = [], None, None
+
+    for e in entries:
+        text = e.text.replace("\n", " ").strip()
+        if not text:
+            continue
+        if buf_start is None:
+            buf_start = e.start
+        buf_texts.append(text)
+        buf_end = e.end
+
+        joined = " ".join(buf_texts)
+        cur_dur = (buf_end - buf_start).total_seconds() if buf_start is not None else 0.0
+        cur_len = len(joined)
+
+        if _SENTENCE_END_RE.search(joined) or cur_dur >= max_duration or cur_len >= max_chars:
+            _flush()
+
+    _flush()
+    return merged
